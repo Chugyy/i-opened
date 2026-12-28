@@ -20,7 +20,7 @@ async def create(pool: asyncpg.Pool, calendar_id: UUID, label: str, type: str, o
         return dict(row)
 
 
-async def update(pool: asyncpg.Pool, question_id: UUID, fields: dict) -> dict | None:
+async def update(pool: asyncpg.Pool, question_id: UUID, fields: dict, calendar_id: UUID | str | None = None) -> dict | None:
     if not fields:
         return None
     processed = {}
@@ -30,9 +30,14 @@ async def update(pool: asyncpg.Pool, question_id: UUID, fields: dict) -> dict | 
         else:
             processed[k] = v
     assignments = ", ".join(f"{col} = ${i + 2}" for i, col in enumerate(processed))
-    query = f"UPDATE questions SET {assignments}, updated_at = now() WHERE id = $1 RETURNING *"
+    values = [question_id, *processed.values()]
+    scope = ""
+    if calendar_id is not None:
+        values.append(calendar_id)
+        scope = f" AND calendar_id = ${len(values)}"
+    query = f"UPDATE questions SET {assignments}, updated_at = now() WHERE id = $1{scope} RETURNING *"
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(query, question_id, *processed.values())
+        row = await conn.fetchrow(query, *values)
         return dict(row) if row else None
 
 

@@ -39,12 +39,14 @@ function SlotsPanel({
   calendar,
   leadId,
   unlocked,
+  version,
   onConfirm,
 }: {
   slug: string;
   calendar: PublicCalendar;
   leadId: string | null;
   unlocked: boolean;
+  version: number;
   onConfirm: (slot: Slot) => void;
 }) {
   const [selectedMonth, setSelectedMonth] = useState(new Date());
@@ -52,6 +54,12 @@ function SlotsPanel({
   const [slots, setSlots] = useState<Slot[]>([]);
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [selectedSlot, setSelectedSlot] = useState<Slot | null>(null);
+
+  // Après un refus (créneau pris), recharge le jour affiché
+  useEffect(() => {
+    if (version > 0 && selectedDate) loadSlots(selectedDate);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [version]);
 
   const today = startOfDay(new Date());
   const monthStart = startOfMonth(selectedMonth);
@@ -195,6 +203,7 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
   const [leadId, setLeadId] = useState<string | null>(null);
   const [bookingResult, setBookingResult] = useState<{ startsAt: string; endsAt: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [slotsVersion, setSlotsVersion] = useState(0);
 
   const [contact, setContact] = useState({ first_name: '', last_name: '', email: '', phone: '' });
   const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
@@ -244,9 +253,19 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
       const res = await fetch(`${API}/api/book/${slug}/confirm`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ leadId, startsAt: slot.startsAt, endsAt: slot.endsAt }),
+        body: JSON.stringify({
+          leadId,
+          startsAt: slot.startsAt,
+          endsAt: slot.endsAt,
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        }),
       });
-      if (res.status === 409) { toast.error('Ce créneau vient d\'être pris.'); return; }
+      if (res.status === 409) {
+        toast.error('Ce créneau n’est plus disponible. Choisissez-en un autre.');
+        // Recharge les créneaux : celui-ci disparaît de la liste
+        setSlotsVersion((v) => v + 1);
+        return;
+      }
       if (!res.ok) { toast.error('Erreur lors de la confirmation'); return; }
       setBookingResult({ startsAt: slot.startsAt, endsAt: slot.endsAt });
       setConfirmed(true);
@@ -461,6 +480,7 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
                 calendar={calendar}
                 leadId={leadId}
                 unlocked={qualified}
+                version={slotsVersion}
                 onConfirm={handleConfirm}
               />
             )}

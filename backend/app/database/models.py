@@ -144,6 +144,7 @@ class Booking(Base):
     status = Column(String(20), nullable=False)
     gcal_event_id = Column(String(255))
     cancel_reason = Column(Text)
+    prospect_timezone = Column(String(64))
     created_at = Column(DateTime(timezone=True), nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=False)
 

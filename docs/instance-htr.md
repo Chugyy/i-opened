@@ -31,7 +31,7 @@ Frontend : `NEXT_PUBLIC_API_URL` = URL publique de l'API HTR (variable de build 
 
 ## Checklist de deploiement Dokploy (Dedibox, `100.91.248.86:3000`)
 1. Dokploy : creer le projet `I-Opened-HTR` ; ajouter un service PostgreSQL (`htr-postgres`), volume persistant.
-2. Appliquer les migrations `backend/app/database/migrations/*.sql` dans l'ordre (001, 002, 003 x2) sur `iopened_htr`.
+2. Appliquer les migrations `backend/app/database/migrations/*.sql` dans l'ordre (001, 002, 003 x2, 004) sur `iopened_htr`.
 3. Creer `htr-backend` et `htr-frontend` sur les images ghcr (`ghcr-dedibox`), tag `:<sha>` du commit mergé (pas `:latest`).
 4. Renseigner les variables ci-dessus ; healthcheck backend `/health` (port 8000).
 5. Domaines + TLS (DNS vers la Dedibox) ; verifier le CORS/`FRONTEND_URL`.

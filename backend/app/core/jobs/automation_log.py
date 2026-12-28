@@ -14,12 +14,40 @@ from config.config import settings
 from app.core.services.email_service import send_email
 from app.core.services.whatsapp_service import check_whatsapp_exists, send_whatsapp
 from app.core.utils.automation_step import resolve_variables
+from app.core.utils.french_date import format_appointment
 from app.database.crud import automation as automation_crud
 from app.database.crud import automation_log as log_crud
 from app.database.crud import automation_step as step_crud
 from app.database.crud import lead as lead_crud
 
 logger = logging.getLogger(__name__)
+
+_BOOKING_TRIGGERS = ("booking_confirme", "avant_rdv", "apres_rdv")
+
+
+def _subject(trigger: str | None, calendar_name: str) -> str:
+    if trigger == "booking_confirme":
+        return f"Confirmation de votre RDV — {calendar_name}" if calendar_name else "Confirmation de votre RDV"
+    if trigger == "avant_rdv":
+        return "Rappel — votre rendez-vous"
+    if trigger == "apres_rdv":
+        return "Suite à votre rendez-vous"
+    return "Prenez votre rendez-vous"
+
+
+def _concerned_booking(bookings: list[dict], trigger: str | None) -> dict | None:
+    """Le RDV confirme dont parle le message (un lead peut en avoir annule ou en avoir plusieurs)."""
+    confirmed = [b for b in bookings if b.get("status") == "confirmed"]
+    if not confirmed:
+        return None
+    now = datetime.now(timezone.utc)
+    if trigger == "booking_confirme":
+        return max(confirmed, key=lambda b: b["created_at"])
+    if trigger == "apres_rdv":
+        ended = [b for b in confirmed if b["ends_at"] <= now]
+        return max(ended or confirmed, key=lambda b: b["starts_at"])
+    upcoming = [b for b in confirmed if b["starts_at"] >= now]
+    return min(upcoming, key=lambda b: b["starts_at"]) if upcoming else max(confirmed, key=lambda b: b["starts_at"])
 
 
 async def execute_step(
@@ -28,7 +56,7 @@ async def execute_step(
 ) -> str:
     """Execute a single automation step (send email or WhatsApp).
 
-    Returns "sent" or "failed".
+    Returns "sent", "failed" or "cancelled" (booking cancelled meanwhile).
     """
     log_id = log["id"]
 
@@ -44,31 +72,37 @@ async def execute_step(
         await log_crud.update_status(pool, log_id=log_id, status="failed", error_message="lead_not_found")
         return "failed"
 
-    # Fetch calendar name for {calendrier} variable
+    # Fetch calendar name for {calendrier} variable, and the owner (timezone, organizer)
     calendar_name = ""
+    admin = None
     try:
         from app.database.crud import calendar as calendar_crud
+        from app.database.crud import user as user_crud
         cal = await calendar_crud.get(pool, calendar_id=lead.get("calendar_id"))
         if cal:
             calendar_name = cal.get("name", "")
-    except Exception:
-        pass
+            admin = await user_crud.get_by_id(pool, user_id=cal["user_id"])
+    except Exception as e:
+        logger.warning("Failed to load calendar for log %s: %s", log_id, e)
 
     # Fetch booking date for {date_rdv} variable
     date_rdv = "N/A"
+    booking = None
     try:
         from app.database.crud import booking as booking_crud
         bookings = await booking_crud.list_by_lead(pool, lead_id=log["lead_id"])
-        if bookings:
-            from datetime import timezone as _tz
-            dt = bookings[0].get("starts_at")
-            if dt:
-                if hasattr(dt, "strftime"):
-                    date_rdv = dt.strftime("%A %d %B %Y à %H:%M")
-                else:
-                    date_rdv = str(dt)
-    except Exception:
-        pass
+        booking = _concerned_booking(bookings, log.get("trigger"))
+        if booking:
+            date_rdv = format_appointment(
+                booking["starts_at"],
+                (admin or {}).get("timezone"),
+                booking.get("prospect_timezone"),
+            )
+        elif bookings and log.get("trigger") in _BOOKING_TRIGGERS:
+            await log_crud.update_status(pool, log_id=log_id, status="cancelled")
+            return "cancelled"
+    except Exception as e:
+        logger.warning("Failed to format booking date for log %s: %s", log_id, e)
 
     # Resolve variables in content
     context = {
@@ -83,39 +117,26 @@ async def execute_step(
     channel = step["channel"]
 
     if channel == "email":
-        subject = f"Rappel — votre rendez-vous"
+        subject = _subject(log.get("trigger"), calendar_name)
 
         # Generate .ics invitation for booking confirmation emails
         ics_data = None
-        if log.get("trigger") == "booking_confirme":
+        if log.get("trigger") == "booking_confirme" and booking:
             try:
                 from app.core.utils.ical import generate_ics
-                from app.database.crud import booking as booking_crud
-                from app.database.crud import calendar as cal_crud
-                from app.database.crud import user as user_crud
 
-                bookings = await booking_crud.list_by_lead(pool, lead_id=log["lead_id"])
-                if bookings:
-                    bk = bookings[0]
-                    cal = await cal_crud.get(pool, calendar_id=lead.get("calendar_id"))
-                    admin = await user_crud.get_by_id(pool, user_id=cal["user_id"]) if cal else None
-
-                    prospect_name = f"{lead.get('first_name', '')} {lead.get('last_name', '')}".strip()
-                    organizer_email = admin["email"] if admin else settings.smtp_email
-                    organizer_name = admin.get("full_name", "I-Opened") if admin else "I-Opened"
-
-                    ics_data = generate_ics(
-                        booking_id=bk["id"],
-                        starts_at=bk["starts_at"],
-                        ends_at=bk["ends_at"],
-                        summary=f"RDV — {calendar_name}" if calendar_name else "Votre rendez-vous",
-                        organizer_email=organizer_email,
-                        organizer_name=organizer_name,
-                        attendee_email=lead["email"],
-                        attendee_name=prospect_name,
-                        description=f"Rendez-vous {calendar_name} confirmé via I-Opened",
-                    )
-                    subject = f"Confirmation de votre RDV — {calendar_name}"
+                prospect_name = f"{lead.get('first_name', '')} {lead.get('last_name', '')}".strip()
+                ics_data = generate_ics(
+                    booking_id=booking["id"],
+                    starts_at=booking["starts_at"],
+                    ends_at=booking["ends_at"],
+                    summary=f"RDV — {calendar_name}" if calendar_name else "Votre rendez-vous",
+                    organizer_email=admin["email"] if admin else settings.smtp_email,
+                    organizer_name=admin.get("full_name", "I-Opened") if admin else "I-Opened",
+                    attendee_email=lead["email"],
+                    attendee_name=prospect_name,
+                    description=f"Rendez-vous {calendar_name} confirmé via I-Opened",
+                )
             except Exception as e:
                 logger.warning("Failed to generate .ics for log %s: %s", log_id, e)
 
@@ -185,7 +206,7 @@ async def process_automation_queue(pool: asyncpg.Pool) -> dict:
         result = await execute_step(pool, log)
         if result == "sent":
             sent_count += 1
-        else:
+        elif result == "failed":
             failed_count += 1
 
     return {

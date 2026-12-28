@@ -435,7 +435,7 @@ async def update_question(
         raise HTTPException(status_code=404, detail="Calendar not found")
 
     fields = data.model_dump(exclude_unset=True)
-    row = await question_crud.update(pool, question_id=question_id, **fields)
+    row = await question_crud.update(pool, question_id=question_id, fields=fields, calendar_id=calendar_id)
     if not row:
         raise HTTPException(status_code=404, detail="Question not found")
     return _row_to_question(row)

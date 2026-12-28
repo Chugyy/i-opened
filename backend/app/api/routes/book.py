@@ -4,8 +4,10 @@ import json as _json
 import logging
 from datetime import datetime, date, timedelta, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, HTTPException, Query, Request
+import asyncpg
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 
 from app.api.models.booking import (
     PublicCalendarResponse,
@@ -24,10 +26,39 @@ from app.database.crud import qualification_rule as rule_crud
 from app.database.crud import booking as booking_crud
 from app.database.crud import availability as availability_crud
 from app.database.crud import user as user_crud
+from app.core.jobs.booking_notification import notify_owner
+from app.core.utils.french_date import valid_timezone
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/book", tags=["book"])
+
+# Delai minimal entre la reservation et le rendez-vous.
+MIN_NOTICE = timedelta(hours=2)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _bookable(all_slots: list[datetime]) -> list[datetime]:
+    """Ecarte les creneaux passes ou a moins de MIN_NOTICE."""
+    earliest = _now() + MIN_NOTICE
+    return [s for s in all_slots if s >= earliest]
+
+
+async def _owner_bookings(pool, owner_id, all_slots: list[datetime], slot_duration: int) -> list[dict]:
+    if not all_slots:
+        return []
+    return await booking_crud.list_busy(
+        pool, user_id=owner_id, start=min(all_slots),
+        end=max(all_slots) + timedelta(minutes=slot_duration),
+    )
+
+
+def _slot_taken(available: list[datetime], starts_at: datetime) -> HTTPException:
+    next_slots = [s.isoformat() for s in available if s > starts_at][:5]
+    return HTTPException(status_code=409, detail={"code": "slot_taken", "next_available_slots": next_slots})
 
 
 def get_pool(request: Request):
@@ -228,11 +259,9 @@ async def get_available_slots(
     # Generate theoretical slots (returns UTC-aware datetimes)
     from app.core.utils.availability import generate_slots
     slot_duration = calendar["slot_duration"]
-    all_slots = generate_slots(day_availability, slot_duration=slot_duration, target_date=target_date, admin_tz=admin_tz)
+    all_slots = _bookable(generate_slots(day_availability, slot_duration=slot_duration, target_date=target_date, admin_tz=admin_tz))
 
-    # Fetch existing bookings
-    from_dt = datetime.combine(target_date, datetime.min.time()).replace(tzinfo=timezone.utc)
-    existing_bookings = await booking_crud.list_by_calendar(pool, calendar_id=calendar_id, from_dt=from_dt)
+    existing_bookings = await _owner_bookings(pool, calendar["user_id"], all_slots, slot_duration)
 
     # Fetch GCal blocked events (non-blocking)
     gcal_events: list[dict] = []
@@ -276,17 +305,20 @@ def _compute_available_slots(
     slot_duration: int,
 ) -> list[datetime]:
     """Remove booked and gcal-blocked slots. Returns sorted list of available starts (preserving original tzinfo)."""
-    booked_naive = {_to_utc_naive(b["starts_at"]) for b in bookings if b.get("starts_at")}
+    delta = timedelta(minutes=slot_duration)
+    booked = [
+        (_to_utc_naive(b["starts_at"]), _to_utc_naive(b.get("ends_at") or b["starts_at"] + delta))
+        for b in bookings if b.get("starts_at")
+    ]
 
     available = []
-    delta = timedelta(minutes=slot_duration)
 
     for slot_start in all_slots:
         s_naive = _to_utc_naive(slot_start)
         slot_end_naive = s_naive + delta
 
         # Skip if booked
-        if s_naive in booked_naive:
+        if any(s_naive < end and slot_end_naive > start for start, end in booked):
             continue
 
         # Skip if overlaps with any gcal event
@@ -316,7 +348,7 @@ def _compute_available_slots(
 # ---------------------------------------------------------------------------
 
 @router.post("/{slug}/confirm", response_model=ConfirmBookingResponse, status_code=201)
-async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Request):
+async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Request, background: BackgroundTasks):
     pool = get_pool(request)
     calendar = await _get_active_calendar(pool, slug)
     calendar_id = str(calendar["id"])
@@ -329,10 +361,16 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
         starts_at = datetime.fromisoformat(body.starts_at)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid starts_at format. Use ISO 8601 with timezone.")
+    if starts_at.tzinfo is None:
+        raise HTTPException(status_code=400, detail="Invalid starts_at format. Use ISO 8601 with timezone.")
 
     slot_duration = calendar["slot_duration"]
     ends_at = starts_at + timedelta(minutes=slot_duration)
-    target_date = starts_at.date()
+
+    # Get admin timezone — le jour demande est celui du proprietaire
+    admin_user = await user_crud.get_by_id(pool, user_id=calendar["user_id"])
+    admin_tz = admin_user.get("timezone", "Europe/Paris") if admin_user else "Europe/Paris"
+    target_date = starts_at.astimezone(ZoneInfo(admin_tz)).date()
 
     # Verify slot is still available
     availabilities = await availability_crud.list_by_calendar(pool, calendar_id=calendar_id)
@@ -345,15 +383,10 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
     if not day_availability:
         raise HTTPException(status_code=409, detail="No availability on selected date")
 
-    # Get admin timezone
-    admin_user = await user_crud.get_by_id(pool, user_id=calendar["user_id"])
-    admin_tz = admin_user.get("timezone", "Europe/Paris") if admin_user else "Europe/Paris"
-
     from app.core.utils.availability import generate_slots
-    all_slots = generate_slots(day_availability, slot_duration=slot_duration, target_date=target_date, admin_tz=admin_tz)
+    all_slots = _bookable(generate_slots(day_availability, slot_duration=slot_duration, target_date=target_date, admin_tz=admin_tz))
 
-    from_dt = datetime.combine(target_date, datetime.min.time()).replace(tzinfo=timezone.utc)
-    existing_bookings = await booking_crud.list_by_calendar(pool, calendar_id=calendar_id, from_dt=from_dt)
+    existing_bookings = await _owner_bookings(pool, calendar["user_id"], all_slots, slot_duration)
 
     gcal_events: list[dict] = []
     gcal_sync = None
@@ -369,29 +402,24 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
 
     available = _compute_available_slots(all_slots, existing_bookings, gcal_events, slot_duration)
 
-    # Normalize for comparison — convert everything to UTC-naive
-    starts_cmp = _to_utc_naive(starts_at) if starts_at.tzinfo else starts_at
-    available_naive = [_to_utc_naive(s) if s.tzinfo else s for s in available]
-    if starts_cmp not in available_naive:
-        next_slots = [
-            s.replace(tzinfo=timezone.utc).isoformat() if not s.tzinfo else s.isoformat()
-            for s, sn in zip(available, available_naive)
-            if sn > starts_cmp
-        ][:5]
-        raise HTTPException(
-            status_code=409,
-            detail={"code": "slot_taken", "next_available_slots": next_slots},
-        )
+    if starts_at not in available:
+        raise _slot_taken(available, starts_at)
 
-    # Create booking
-    booking = await booking_crud.create(
-        pool,
-        lead_id=body.lead_id,
-        calendar_id=calendar_id,
-        starts_at=starts_at,
-        ends_at=ends_at,
-        gcal_event_id=None,
-    )
+    # Create booking — la base refuse le second de deux confirmations simultanees
+    prospect_tz = valid_timezone(body.timezone)
+    try:
+        booking = await booking_crud.create(
+            pool,
+            lead_id=body.lead_id,
+            calendar_id=calendar_id,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            gcal_event_id=None,
+            prospect_timezone=prospect_tz,
+        )
+    except asyncpg.exceptions.ExclusionViolationError:
+        taken = await _owner_bookings(pool, calendar["user_id"], all_slots, slot_duration)
+        raise _slot_taken(_compute_available_slots(all_slots, taken, gcal_events, slot_duration), starts_at)
 
     # Update lead status to booked
     from uuid import UUID as _UUID
@@ -444,6 +472,10 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
         await process_automation_queue(pool)
     except Exception as e:
         logger.warning("Automation scheduling failed for booking %s: %s", booking["id"], e)
+
+    # Apres la reponse : previent le proprietaire sans retarder la reservation
+    background.add_task(notify_owner, pool, lead_id=body.lead_id, owner=admin_user,
+                        calendar_name=calendar.get("name", ""), starts_at=starts_at)
 
     return ConfirmBookingResponse(
         booking_id=str(booking["id"]),
