@@ -5,6 +5,7 @@ Adapted from lib/tools/email imap_smtp_client.
 
 import logging
 import smtplib
+from html import escape
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -107,18 +108,22 @@ def send_booking_notification_to_admin(
     calendar_name: str,
     date_str: str,
     lead_id: str,
+    phone: str = "",
+    answers: list[tuple[str, str]] | None = None,
 ) -> bool:
     """Send notification to admin when a booking is created."""
     subject = f"Nouveau RDV — {prospect_name}"
     body = f"""
     <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto;">
         <h2>Nouveau rendez-vous</h2>
-        <p><strong>{prospect_name}</strong> ({prospect_email}) a pris un RDV :</p>
+        <p><strong>{escape(prospect_name)}</strong> ({escape(prospect_email)}) a pris un RDV :</p>
         <ul>
-            <li>Calendrier : {calendar_name}</li>
-            <li>Date : {date_str}</li>
+            <li>Téléphone : {escape(phone or "—")}</li>
+            <li>Calendrier : {escape(calendar_name)}</li>
+            <li>Date : {escape(date_str)}</li>
+            {"".join(f"<li>{escape(q)} : {escape(a)}</li>" for q, a in answers or [])}
         </ul>
-        <p><a href="{settings.app_url}/leads/{lead_id}">Voir le lead</a></p>
+        <p><a href="{settings.frontend_url}/leads/{lead_id}">Voir le lead</a></p>
     </div>
     """
     return send_email(to=admin_email, subject=subject, body=body, html=True)

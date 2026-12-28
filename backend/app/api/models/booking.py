@@ -141,6 +141,7 @@ class AvailableSlotsResponse(BaseSchema):
 class ConfirmBookingRequest(BaseSchema):
     lead_id: StrUUID = Field(..., alias="leadId")
     starts_at: str = Field(..., alias="startsAt")  # ISO 8601 timezone-aware
+    timezone: Optional[str] = Field(None, max_length=64)  # fuseau IANA du prospect
 
 
 class ConfirmBookingResponse(BaseSchema):

@@ -6,15 +6,16 @@ from uuid import UUID
 import asyncpg
 
 
-async def create(pool: asyncpg.Pool, lead_id: UUID, calendar_id: UUID, starts_at: datetime, ends_at: datetime, gcal_event_id: str | None = None) -> dict:
+async def create(pool: asyncpg.Pool, lead_id: UUID, calendar_id: UUID, starts_at: datetime, ends_at: datetime, gcal_event_id: str | None = None, prospect_timezone: str | None = None) -> dict:
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            "INSERT INTO bookings (lead_id, calendar_id, starts_at, ends_at, status, gcal_event_id, created_at, updated_at) VALUES ($1, $2, $3, $4, 'confirmed', $5, now(), now()) RETURNING *",
+            "INSERT INTO bookings (lead_id, calendar_id, starts_at, ends_at, status, gcal_event_id, prospect_timezone, created_at, updated_at) VALUES ($1, $2, $3, $4, 'confirmed', $5, $6, now(), now()) RETURNING *",
             lead_id,
             calendar_id,
             starts_at,
             ends_at,
             gcal_event_id,
+            prospect_timezone,
         )
         return dict(row)
 
@@ -75,5 +76,17 @@ async def list_upcoming(pool: asyncpg.Pool, calendar_id: UUID | None = None, lim
             calendar_id,
             limit,
             str(user_id) if user_id else None,
+        )
+        return [dict(r) for r in rows]
+
+
+async def list_busy(pool: asyncpg.Pool, user_id: UUID | str, start: datetime, end: datetime) -> list[dict]:
+    """RDV confirmes du proprietaire, tous agendas, qui touchent [start, end[."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT b.starts_at, b.ends_at FROM bookings b JOIN calendars c ON c.id = b.calendar_id WHERE c.user_id = $1::uuid AND b.status = 'confirmed' AND b.starts_at < $3 AND b.ends_at > $2",
+            str(user_id),
+            start,
+            end,
         )
         return [dict(r) for r in rows]
