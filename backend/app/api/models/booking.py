@@ -101,6 +101,7 @@ class PublicCalendarResponse(BaseSchema):
     name: str
     description: Optional[str] = None
     slot_duration: int = Field(..., alias="slotDuration")
+    timezone: str  # fuseau IANA du proprietaire
     questions: List[PublicQuestionResponse]
 
 

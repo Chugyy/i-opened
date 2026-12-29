@@ -36,6 +36,9 @@ router = APIRouter(prefix="/api/book", tags=["book"])
 # Delai minimal entre la reservation et le rendez-vous.
 MIN_NOTICE = timedelta(hours=2)
 
+# Plus longue periode demandable en une fois : un mois affiche, plus ses bords.
+MAX_RANGE_DAYS = 45
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -53,6 +56,41 @@ async def _owner_bookings(pool, owner_id, all_slots: list[datetime], slot_durati
     return await booking_crud.list_busy(
         pool, user_id=owner_id, start=min(all_slots),
         end=max(all_slots) + timedelta(minutes=slot_duration),
+    )
+
+
+def _slots_between(availabilities: list[dict], start: date, end: date, slot_duration: int, admin_tz: str) -> list[datetime]:
+    """Creneaux theoriques encore reservables, du jour `start` au jour `end` inclus (jours du proprietaire)."""
+    from app.core.utils.availability import generate_slots
+    by_day: dict = {}
+    for a in availabilities:
+        if a.get("is_active"):
+            by_day.setdefault(a["day_of_week"], a)
+    slots: list[datetime] = []
+    for offset in range((end - start).days + 1):
+        day = start + timedelta(days=offset)
+        if day.weekday() in by_day:
+            slots += generate_slots(by_day[day.weekday()], slot_duration=slot_duration, target_date=day, admin_tz=admin_tz)
+    return _bookable(slots)
+
+
+async def _own_booking(pool, lead_id, starts_at: datetime) -> Optional[dict]:
+    """RDV deja confirme par ce prospect a cette heure : un double clic n'est pas un conflit."""
+    bookings = await booking_crud.list_by_lead(pool, lead_id=lead_id)
+    return next((b for b in bookings if b["status"] == "confirmed" and b["starts_at"] == starts_at), None)
+
+
+def _confirmation(booking: dict, gcal_event_id: Optional[str] = None) -> ConfirmBookingResponse:
+    return ConfirmBookingResponse(
+        booking_id=str(booking["id"]),
+        lead_id=str(booking["lead_id"]),
+        calendar_id=str(booking["calendar_id"]),
+        starts_at=booking["starts_at"],
+        ends_at=booking["ends_at"],
+        status="confirmed",
+        gcal_event_id=gcal_event_id or booking.get("gcal_event_id"),
+        emails_sent=False,  # handled by automation worker
+        created_at=booking["created_at"],
     )
 
 
@@ -96,12 +134,14 @@ async def get_public_calendar(slug: str, request: Request):
     pool = get_pool(request)
     calendar = await _get_active_calendar(pool, slug)
     questions = await question_crud.list_by_calendar(pool, calendar_id=str(calendar["id"]))
+    owner = await user_crud.get_by_id(pool, user_id=calendar["user_id"])
 
     return PublicCalendarResponse(
         calendar_id=str(calendar["id"]),
         name=calendar["name"],
         description=calendar.get("description"),
         slot_duration=calendar["slot_duration"],
+        timezone=(owner or {}).get("timezone") or "Europe/Paris",
         questions=[
             PublicQuestionResponse(
                 id=str(q["id"]),
@@ -225,8 +265,8 @@ async def get_available_slots(
     slug: str,
     request: Request,
     date: str = Query(..., description="YYYY-MM-DD"),
+    to: Optional[str] = Query(None, description="Dernier jour inclus, YYYY-MM-DD ; absent : un seul jour"),
     lead_id: str = Query(..., alias="leadId"),
-    tz: Optional[str] = Query(None, description="Prospect timezone, e.g. America/New_York"),
 ):
     pool = get_pool(request)
     calendar = await _get_active_calendar(pool, slug)
@@ -235,8 +275,11 @@ async def get_available_slots(
     # Validate date param
     try:
         target_date = datetime.strptime(date, "%Y-%m-%d").date()
+        last_date = datetime.strptime(to, "%Y-%m-%d").date() if to else target_date
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD.")
+    if not 0 <= (last_date - target_date).days <= MAX_RANGE_DAYS:
+        raise HTTPException(status_code=400, detail=f"Invalid range. At most {MAX_RANGE_DAYS} days.")
 
     # Verify lead is qualified
     await _get_qualified_lead(pool, lead_id=lead_id, calendar_id=calendar_id)
@@ -245,21 +288,11 @@ async def get_available_slots(
     admin_user = await user_crud.get_by_id(pool, user_id=calendar["user_id"])
     admin_tz = admin_user.get("timezone", "Europe/Paris") if admin_user else "Europe/Paris"
 
-    # Fetch availabilities for the day
     availabilities = await availability_crud.list_by_calendar(pool, calendar_id=calendar_id)
-    day_of_week = target_date.weekday()  # 0=Monday ... 6=Sunday
-    day_availability = next(
-        (a for a in availabilities if a["day_of_week"] == day_of_week and a.get("is_active")),
-        None,
-    )
-
-    if not day_availability:
-        return AvailableSlotsResponse(date=date, slot_duration=calendar["slot_duration"], slots=[])
-
-    # Generate theoretical slots (returns UTC-aware datetimes)
-    from app.core.utils.availability import generate_slots
     slot_duration = calendar["slot_duration"]
-    all_slots = _bookable(generate_slots(day_availability, slot_duration=slot_duration, target_date=target_date, admin_tz=admin_tz))
+    all_slots = _slots_between(availabilities, target_date, last_date, slot_duration, admin_tz)
+    if not all_slots:
+        return AvailableSlotsResponse(date=date, slot_duration=slot_duration, slots=[])
 
     existing_bookings = await _owner_bookings(pool, calendar["user_id"], all_slots, slot_duration)
 
@@ -367,6 +400,10 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
     slot_duration = calendar["slot_duration"]
     ends_at = starts_at + timedelta(minutes=slot_duration)
 
+    already = await _own_booking(pool, body.lead_id, starts_at)
+    if already:
+        return _confirmation(already)
+
     # Get admin timezone — le jour demande est celui du proprietaire
     admin_user = await user_crud.get_by_id(pool, user_id=calendar["user_id"])
     admin_tz = admin_user.get("timezone", "Europe/Paris") if admin_user else "Europe/Paris"
@@ -374,17 +411,9 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
 
     # Verify slot is still available
     availabilities = await availability_crud.list_by_calendar(pool, calendar_id=calendar_id)
-    day_of_week = target_date.weekday()
-    day_availability = next(
-        (a for a in availabilities if a["day_of_week"] == day_of_week and a.get("is_active")),
-        None,
-    )
-
-    if not day_availability:
+    all_slots = _slots_between(availabilities, target_date, target_date, slot_duration, admin_tz)
+    if not all_slots:
         raise HTTPException(status_code=409, detail="No availability on selected date")
-
-    from app.core.utils.availability import generate_slots
-    all_slots = _bookable(generate_slots(day_availability, slot_duration=slot_duration, target_date=target_date, admin_tz=admin_tz))
 
     existing_bookings = await _owner_bookings(pool, calendar["user_id"], all_slots, slot_duration)
 
@@ -403,6 +432,10 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
     available = _compute_available_slots(all_slots, existing_bookings, gcal_events, slot_duration)
 
     if starts_at not in available:
+        # Le premier de deux clics a pu aboutir pendant cette verification
+        already = await _own_booking(pool, body.lead_id, starts_at)
+        if already:
+            return _confirmation(already)
         raise _slot_taken(available, starts_at)
 
     # Create booking — la base refuse le second de deux confirmations simultanees
@@ -418,6 +451,9 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
             prospect_timezone=prospect_tz,
         )
     except asyncpg.exceptions.ExclusionViolationError:
+        already = await _own_booking(pool, body.lead_id, starts_at)
+        if already:
+            return _confirmation(already)
         taken = await _owner_bookings(pool, calendar["user_id"], all_slots, slot_duration)
         raise _slot_taken(_compute_available_slots(all_slots, taken, gcal_events, slot_duration), starts_at)
 
@@ -477,14 +513,4 @@ async def confirm_booking(slug: str, body: ConfirmBookingRequest, request: Reque
     background.add_task(notify_owner, pool, lead_id=body.lead_id, owner=admin_user,
                         calendar_name=calendar.get("name", ""), starts_at=starts_at)
 
-    return ConfirmBookingResponse(
-        booking_id=str(booking["id"]),
-        lead_id=body.lead_id,
-        calendar_id=calendar_id,
-        starts_at=booking["starts_at"],
-        ends_at=booking["ends_at"],
-        status="confirmed",
-        gcal_event_id=gcal_event_id,
-        emails_sent=False,  # handled by automation worker
-        created_at=booking["created_at"],
-    )
+    return _confirmation(booking, gcal_event_id)

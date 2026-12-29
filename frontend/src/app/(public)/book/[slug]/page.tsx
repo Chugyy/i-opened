@@ -1,23 +1,27 @@
 'use client';
 
-import { use, useState, useEffect } from 'react';
-import { format, addMonths, subMonths, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay, isBefore, startOfDay } from 'date-fns';
-import { fr } from 'date-fns/locale';
-import { CalendarCheck, ChevronLeft, ChevronRight, CheckCircle2, Clock } from 'lucide-react';
+import { use, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { CalendarCheck, CheckCircle2, Clock, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
+import { SlotPicker, type Slot } from './SlotPicker';
+import { deviceTimezone, longDayIn, timeIn, timezoneLabel } from './timezone';
 
 const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+
+// Durée de l'écran « c'est noté » entre les coordonnées et le calendrier
+const VALIDATED_MS = 1200;
 
 interface PublicCalendar {
   calendarId: string;
   name: string;
   description?: string;
   slotDuration: number;
+  timezone: string;
   questions: Question[];
 }
 
@@ -29,156 +33,19 @@ interface Question {
   required: boolean;
 }
 
-interface Slot { startsAt: string; endsAt: string; }
 interface QualifyResponse { leadId: string; qualified: boolean; }
 
-// ─── Slots Panel ─────────────────────────────────────────────────────────────
+const CONTACT_FIELDS = [
+  { name: 'first_name', label: 'Prénom', type: 'text', autoComplete: 'given-name', half: true },
+  { name: 'last_name', label: 'Nom', type: 'text', autoComplete: 'family-name', half: true },
+  { name: 'email', label: 'Email', type: 'email', autoComplete: 'email', half: false },
+  { name: 'phone', label: 'Téléphone', type: 'tel', autoComplete: 'tel', half: false },
+] as const;
 
-function SlotsPanel({
-  slug,
-  calendar,
-  leadId,
-  unlocked,
-  version,
-  onConfirm,
-}: {
-  slug: string;
-  calendar: PublicCalendar;
-  leadId: string | null;
-  unlocked: boolean;
-  version: number;
-  onConfirm: (slot: Slot) => void;
-}) {
-  const [selectedMonth, setSelectedMonth] = useState(new Date());
-  const [selectedDate, setSelectedDate] = useState<Date | null>(null);
-  const [slots, setSlots] = useState<Slot[]>([]);
-  const [slotsLoading, setSlotsLoading] = useState(false);
-  const [selectedSlot, setSelectedSlot] = useState<Slot | null>(null);
-
-  // Après un refus (créneau pris), recharge le jour affiché
-  useEffect(() => {
-    if (version > 0 && selectedDate) loadSlots(selectedDate);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [version]);
-
-  const today = startOfDay(new Date());
-  const monthStart = startOfMonth(selectedMonth);
-  const monthDays = eachDayOfInterval({ start: monthStart, end: endOfMonth(selectedMonth) });
-
-  async function loadSlots(date: Date) {
-    setSelectedDate(date);
-    setSelectedSlot(null);
-    setSlotsLoading(true);
-    try {
-      const dateStr = format(date, 'yyyy-MM-dd');
-      const res = await fetch(
-        `${API}/api/book/${slug}/slots?date=${dateStr}${leadId ? `&leadId=${leadId}` : ''}`
-      );
-      const data = await res.json();
-      setSlots(Array.isArray(data) ? data : (data.slots ?? []));
-    } catch {
-      toast.error('Impossible de charger les créneaux');
-    } finally {
-      setSlotsLoading(false);
-    }
-  }
-
-  return (
-    <div className={cn('space-y-3 transition-all duration-300', !unlocked && 'pointer-events-none select-none blur-sm')}>
-      {!unlocked && (
-        <p className="text-center text-sm text-muted-foreground">
-          Remplissez le formulaire pour débloquer les créneaux
-        </p>
-      )}
-
-      {/* Month nav */}
-      <div className="flex items-center justify-between">
-        <button
-          onClick={() => setSelectedMonth((m) => subMonths(m, 1))}
-          className="rounded-md p-1 hover:bg-muted"
-          disabled={isBefore(subMonths(selectedMonth, 1), today)}
-        >
-          <ChevronLeft className="size-4" />
-        </button>
-        <p className="text-sm font-medium capitalize">
-          {format(selectedMonth, 'MMMM yyyy', { locale: fr })}
-        </p>
-        <button
-          onClick={() => setSelectedMonth((m) => addMonths(m, 1))}
-          className="rounded-md p-1 hover:bg-muted"
-        >
-          <ChevronRight className="size-4" />
-        </button>
-      </div>
-
-      {/* Day grid */}
-      <div className="grid grid-cols-7 gap-1 text-center">
-        {['Lu', 'Ma', 'Me', 'Je', 'Ve', 'Sa', 'Di'].map((d) => (
-          <div key={d} className="py-1 text-xs font-medium text-muted-foreground">{d}</div>
-        ))}
-        {Array.from({ length: (monthStart.getDay() + 6) % 7 }).map((_, i) => (
-          <div key={`e-${i}`} />
-        ))}
-        {monthDays.map((day) => {
-          const isPast = isBefore(day, today);
-          const isSelected = selectedDate ? isSameDay(day, selectedDate) : false;
-          return (
-            <button
-              key={day.toISOString()}
-              disabled={isPast}
-              onClick={() => loadSlots(day)}
-              className={cn(
-                'rounded-md py-1.5 text-sm transition-colors',
-                isPast ? 'cursor-not-allowed opacity-30' : 'hover:bg-muted',
-                isSelected ? 'bg-primary text-primary-foreground hover:bg-primary/90' : ''
-              )}
-            >
-              {format(day, 'd')}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Time slots */}
-      {selectedDate && (
-        <div className="space-y-2">
-          <p className="text-sm font-medium">
-            {format(selectedDate, 'dd MMMM yyyy', { locale: fr })}
-          </p>
-          {slotsLoading ? (
-            <div className="grid grid-cols-3 gap-2">
-              {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-9" />)}
-            </div>
-          ) : !slots.length ? (
-            <p className="text-sm text-muted-foreground">Aucun créneau disponible.</p>
-          ) : (
-            <div className="grid grid-cols-3 gap-2">
-              {slots.filter((s) => s.startsAt).map((slot) => (
-                <button
-                  key={slot.startsAt}
-                  onClick={() => setSelectedSlot(slot)}
-                  className={cn(
-                    'rounded-md border px-3 py-2 text-sm transition-colors',
-                    selectedSlot?.startsAt === slot.startsAt
-                      ? 'border-primary bg-primary text-primary-foreground'
-                      : 'border-border hover:bg-muted'
-                  )}
-                >
-                  {format(new Date(slot.startsAt), 'HH:mm')}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {selectedSlot && (
-        <Button className="w-full" onClick={() => onConfirm(selectedSlot)}>
-          Confirmer · {format(new Date(selectedSlot.startsAt), 'dd MMM à HH:mm', { locale: fr })}
-        </Button>
-      )}
-    </div>
-  );
+// Affichée dans la fenêtre d'un autre site : ni marges ni logo, la place va au rendez-vous.
+const noSubscription = () => () => {};
+function useEmbedded(): boolean {
+  return useSyncExternalStore(noSubscription, () => window.self !== window.top, () => false);
 }
 
 // Dit quel champ corriger quand le serveur refuse le formulaire
@@ -201,18 +68,20 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
     utmMedium: typeof sp.utm_medium === 'string' ? sp.utm_medium : undefined,
     utmCampaign: typeof sp.utm_campaign === 'string' ? sp.utm_campaign : undefined,
   };
+  const embedded = useEmbedded();
 
   const [calendar, setCalendar] = useState<PublicCalendar | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [qualified, setQualified] = useState(false);
-  const [rejected, setRejected] = useState(false);
-  const [confirmed, setConfirmed] = useState(false);
+  const [step, setStep] = useState<'contact' | 'validated' | 'slot' | 'rejected' | 'confirmed'>('contact');
   const [leadId, setLeadId] = useState<string | null>(null);
-  const [bookingResult, setBookingResult] = useState<{ startsAt: string; endsAt: string } | null>(null);
+  const [bookedAt, setBookedAt] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const confirmLock = useRef(false);
   const [slotsVersion, setSlotsVersion] = useState(0);
+  const [chosenTimezone, setChosenTimezone] = useState<string | null>(null);
 
   const [contact, setContact] = useState({ first_name: '', last_name: '', email: '', phone: '' });
   const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
@@ -228,9 +97,15 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
       .finally(() => setLoading(false));
   }, [slug]);
 
+  useEffect(() => {
+    if (step !== 'validated') return;
+    const timer = setTimeout(() => setStep('slot'), VALIDATED_MS);
+    return () => clearTimeout(timer);
+  }, [step]);
+
   async function handleSubmitForm(e: React.FormEvent) {
     e.preventDefault();
-    if (!calendar) return;
+    if (!calendar || submitting) return;
     setSubmitting(true);
 
     const questionAnswers = calendar.questions.map((q) => ({
@@ -247,8 +122,7 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
       if (!res.ok) { toast.error(await submitErrorMessage(res)); return; }
       const data: QualifyResponse = await res.json();
       setLeadId(data.leadId);
-      if (!data.qualified) { setRejected(true); return; }
-      setQualified(true);
+      setStep(data.qualified ? 'validated' : 'rejected');
     } catch {
       toast.error('Erreur réseau');
     } finally {
@@ -256,18 +130,16 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
     }
   }
 
-  async function handleConfirm(slot: Slot) {
-    if (!leadId) return;
+  async function handleConfirm(slot: Slot, timezone: string) {
+    // Le verrou agit dès le premier clic, avant même que le bouton se grise
+    if (!leadId || confirmLock.current) return;
+    confirmLock.current = true;
+    setConfirming(true);
     try {
       const res = await fetch(`${API}/api/book/${slug}/confirm`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          leadId,
-          startsAt: slot.startsAt,
-          endsAt: slot.endsAt,
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        }),
+        body: JSON.stringify({ leadId, startsAt: slot.startsAt, endsAt: slot.endsAt, timezone }),
       });
       if (res.status === 409) {
         toast.error('Ce créneau n’est plus disponible. Choisissez-en un autre.');
@@ -276,22 +148,25 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
         return;
       }
       if (!res.ok) { toast.error('Erreur lors de la confirmation'); return; }
-      setBookingResult({ startsAt: slot.startsAt, endsAt: slot.endsAt });
-      setConfirmed(true);
+      setBookedAt(slot.startsAt);
+      setStep('confirmed');
     } catch {
       toast.error('Erreur réseau');
+    } finally {
+      confirmLock.current = false;
+      setConfirming(false);
     }
   }
 
   if (loading) {
     return (
       <div className="flex min-h-screen items-center justify-center p-4">
-        <Skeleton className="h-96 w-full max-w-2xl" />
+        <Skeleton className="h-96 w-full max-w-lg" />
       </div>
     );
   }
 
-  if (error) {
+  if (error || !calendar) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 p-4 text-center">
         <CalendarCheck className="size-8 text-muted-foreground" />
@@ -300,204 +175,141 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
     );
   }
 
-  if (rejected) {
+  if (step === 'rejected') {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 p-4 text-center">
         <CalendarCheck className="mx-auto size-8 text-muted-foreground" />
         <h2 className="text-lg font-semibold">Aucun créneau disponible</h2>
         <p className="max-w-xs text-sm text-muted-foreground">
-          Aucun créneau n'est disponible pour le moment. Nous vous recontacterons si un créneau se libère.
+          Aucun créneau n&apos;est disponible pour le moment. Nous vous recontacterons si un créneau se libère.
         </p>
       </div>
     );
   }
 
-  if (confirmed && bookingResult) {
+  const timezone = chosenTimezone ?? deviceTimezone(calendar.timezone);
+
+  if (step === 'confirmed' && bookedAt) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-5 p-4 text-center">
-        <div className="rounded-full bg-green-500/10 p-4">
-          <CheckCircle2 className="size-10 text-green-500" />
-        </div>
+      <div role="status" className="flex min-h-screen flex-col items-center justify-center gap-5 p-4 text-center">
+        <CheckCircle2 className="size-16 animate-in zoom-in-50 fade-in text-green-600 duration-300 motion-reduce:animate-none" />
         <div className="max-w-sm space-y-1.5">
           <h1 className="text-xl font-semibold">RDV confirmé !</h1>
-          <p className="text-muted-foreground">
-            {format(new Date(bookingResult.startsAt), 'EEEE dd MMMM yyyy à HH:mm', { locale: fr })}
+          <p className="text-lg font-medium first-letter:uppercase">
+            {longDayIn(bookedAt, timezone)} à {timeIn(bookedAt, timezone)}
           </p>
+          <p className="text-sm text-muted-foreground">Heure de {timezoneLabel(timezone, new Date(bookedAt))}</p>
           <p className="text-sm text-muted-foreground">
             Confirmation envoyée à <strong>{contact.email}</strong>
           </p>
         </div>
-        <p className="text-xs text-muted-foreground">Powered by I-Opened</p>
+        {!embedded && <p className="text-xs text-muted-foreground">Powered by I-Opened</p>}
       </div>
     );
   }
 
-  // ─── Main: Single card with header + split ───────────────────────────────
+  // ─── Une étape à la fois : coordonnées, validation, jour, puis horaire ────
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center gap-4 p-4">
-      {/* Logo */}
-      <div className="flex items-center gap-2">
-        <CalendarCheck className="size-5 text-primary" />
-        <span className="font-semibold">I-Opened</span>
-      </div>
+    <div className={cn('flex min-h-screen flex-col items-center gap-3', embedded ? 'bg-card' : 'p-2 md:justify-center md:p-4')}>
+      <div className={cn('w-full bg-card p-4', embedded ? 'max-w-xl' : 'max-w-lg rounded-xl border shadow-sm md:p-6')}>
+        {step === 'contact' && (
+          <form onSubmit={handleSubmitForm} className="space-y-4">
+            <div>
+              <div className="flex items-baseline justify-between gap-3">
+                <h1 className="text-lg font-semibold">{calendar.name}</h1>
+                <span className="flex shrink-0 items-center gap-1 text-sm text-muted-foreground">
+                  <Clock className="size-3.5" /> {calendar.slotDuration} min
+                </span>
+              </div>
+              {calendar.description && <p className="mt-1 text-sm text-muted-foreground">{calendar.description}</p>}
+            </div>
 
-      {/* Single card — constrained */}
-      <div className="w-full max-w-3xl max-h-[600px] rounded-xl border bg-card shadow-sm overflow-hidden flex flex-col">
-        {/* Card header: title + description */}
-        <div className="px-5 py-4 shrink-0">
-          <h1 className="text-lg font-semibold">{calendar?.name}</h1>
-          {calendar?.description && (
-            <p className="mt-1 text-sm text-muted-foreground">{calendar.description}</p>
-          )}
-          <div className="mt-2 flex items-center gap-3 text-xs text-muted-foreground">
-            <span className="flex items-center gap-1">
-              <Clock className="size-3" /> {calendar?.slotDuration} min
-            </span>
-          </div>
-        </div>
-
-        {/* Card body: split — each side scrolls independently */}
-        <div className="grid md:grid-cols-2 min-h-0 flex-1 border-t">
-          {/* Left: Form — independent scroll */}
-          <div className="overflow-y-auto p-5 md:border-r">
-            <form onSubmit={handleSubmitForm} className="space-y-3">
-              <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Coordonnées</p>
-              <div className="grid gap-3 grid-cols-2">
-                <div className="space-y-1">
-                  <Label className="text-sm">Prénom *</Label>
+            <div className="grid grid-cols-2 gap-3">
+              {CONTACT_FIELDS.map((field) => (
+                <div key={field.name} className={cn('space-y-1', !field.half && 'col-span-2')}>
+                  <Label htmlFor={field.name} className="text-sm">{field.label} *</Label>
                   <Input
-                    value={contact.first_name}
-                    onChange={(e) => setContact((p) => ({ ...p, first_name: e.target.value }))}
-                    required disabled={qualified}
+                    id={field.name} type={field.type} autoComplete={field.autoComplete} required
+                    className="h-11 text-base"
+                    value={contact[field.name]}
+                    onChange={(e) => setContact((p) => ({ ...p, [field.name]: e.target.value }))}
                   />
                 </div>
-                <div className="space-y-1">
-                  <Label className="text-sm">Nom *</Label>
+              ))}
+            </div>
+
+            {calendar.questions.map((q) => (
+              <div key={q.id} role={q.type.endsWith('_choice') ? 'group' : undefined} aria-labelledby={q.type.endsWith('_choice') ? `label-${q.id}` : undefined} className="space-y-1">
+                <Label id={`label-${q.id}`} htmlFor={`q-${q.id}`} className="text-sm leading-snug">
+                  {q.label}{q.required && ' *'}
+                </Label>
+                {(q.type === 'text' || q.type === 'number') && (
                   <Input
-                    value={contact.last_name}
-                    onChange={(e) => setContact((p) => ({ ...p, last_name: e.target.value }))}
-                    required disabled={qualified}
+                    id={`q-${q.id}`} type={q.type} required={q.required}
+                    className="h-11 text-base"
+                    value={(answers[q.id] as string) ?? ''}
+                    onChange={(e) => setAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
                   />
-                </div>
+                )}
+                {q.type === 'single_choice' && q.options?.map((opt) => (
+                  <label key={opt} className="flex min-h-10 cursor-pointer items-center gap-3 rounded-md border px-3 text-sm has-checked:border-primary has-checked:bg-primary/10">
+                    <input
+                      type="radio" name={`q_${q.id}`} value={opt} className="accent-primary"
+                      checked={answers[q.id] === opt}
+                      onChange={() => setAnswers((p) => ({ ...p, [q.id]: opt }))}
+                      required={q.required}
+                    />
+                    {opt}
+                  </label>
+                ))}
+                {q.type === 'multiple_choice' && q.options?.map((opt) => (
+                  <label key={opt} className="flex min-h-10 cursor-pointer items-center gap-3 rounded-md border px-3 text-sm has-checked:border-primary has-checked:bg-primary/10">
+                    <input
+                      type="checkbox" value={opt} className="accent-primary"
+                      checked={((answers[q.id] as string[]) ?? []).includes(opt)}
+                      onChange={(e) => {
+                        const current = (answers[q.id] as string[]) ?? [];
+                        setAnswers((p) => ({
+                          ...p,
+                          [q.id]: e.target.checked ? [...current, opt] : current.filter((v) => v !== opt),
+                        }));
+                      }}
+                    />
+                    {opt}
+                  </label>
+                ))}
               </div>
-              <div className="space-y-1">
-                <Label className="text-sm">Email *</Label>
-                <Input
-                  type="email"
-                  value={contact.email}
-                  onChange={(e) => setContact((p) => ({ ...p, email: e.target.value }))}
-                  required disabled={qualified}
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-sm">Téléphone *</Label>
-                <Input
-                  type="tel" placeholder="+33 6 00 00 00 00"
-                  value={contact.phone}
-                  onChange={(e) => setContact((p) => ({ ...p, phone: e.target.value }))}
-                  required disabled={qualified}
-                />
-              </div>
+            ))}
 
-              {/* Questions — no border separator */}
-              {calendar && calendar.questions.length > 0 && (
-                <>
-                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground pt-1">Questions</p>
-                  {calendar.questions.map((q) => (
-                    <div key={q.id} className="space-y-1">
-                      <Label className="text-sm">
-                        {q.label}{q.required && <span className="text-destructive"> *</span>}
-                      </Label>
-                      {q.type === 'text' && (
-                        <Input
-                          value={(answers[q.id] as string) ?? ''}
-                          onChange={(e) => setAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
-                          required={q.required} disabled={qualified}
-                        />
-                      )}
-                      {q.type === 'number' && (
-                        <Input
-                          type="number"
-                          value={(answers[q.id] as string) ?? ''}
-                          onChange={(e) => setAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
-                          required={q.required} disabled={qualified}
-                        />
-                      )}
-                      {q.type === 'single_choice' && (
-                        <div className="space-y-1">
-                          {q.options?.map((opt) => (
-                            <label key={opt} className="flex items-center gap-2 cursor-pointer text-sm">
-                              <input
-                                type="radio" name={`q_${q.id}`} value={opt}
-                                checked={answers[q.id] === opt}
-                                onChange={() => setAnswers((p) => ({ ...p, [q.id]: opt }))}
-                                required={q.required} disabled={qualified}
-                              />
-                              {opt}
-                            </label>
-                          ))}
-                        </div>
-                      )}
-                      {q.type === 'multiple_choice' && (
-                        <div className="space-y-1">
-                          {q.options?.map((opt) => (
-                            <label key={opt} className="flex items-center gap-2 cursor-pointer text-sm">
-                              <input
-                                type="checkbox" value={opt}
-                                checked={((answers[q.id] as string[]) ?? []).includes(opt)}
-                                onChange={(e) => {
-                                  const current = (answers[q.id] as string[]) ?? [];
-                                  setAnswers((p) => ({
-                                    ...p,
-                                    [q.id]: e.target.checked
-                                      ? [...current, opt]
-                                      : current.filter((v) => v !== opt),
-                                  }));
-                                }}
-                                disabled={qualified}
-                              />
-                              {opt}
-                            </label>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </>
-              )}
+            <Button type="submit" className="h-12 w-full text-base" disabled={submitting}>
+              {submitting ? <><Loader2 className="size-4 animate-spin" /> Vérification…</> : 'Choisir un créneau'}
+            </Button>
+          </form>
+        )}
 
-              {!qualified && (
-                <Button type="submit" className="w-full" disabled={submitting}>
-                  {submitting ? 'Vérification...' : 'Accéder aux créneaux'}
-                </Button>
-              )}
-
-              {qualified && (
-                <p className="text-center text-sm text-green-600 font-medium py-1">
-                  ✓ Validé — choisissez un créneau →
-                </p>
-              )}
-            </form>
+        {step === 'validated' && (
+          <div role="status" className="flex flex-col items-center gap-3 py-24 text-center">
+            <CheckCircle2 className="size-16 animate-in zoom-in-50 fade-in text-green-600 duration-300 motion-reduce:animate-none" />
+            <p className="text-lg font-semibold">C’est noté, {contact.first_name.trim()}</p>
+            <p className="text-muted-foreground">Choisissez maintenant votre créneau.</p>
           </div>
+        )}
 
-          {/* Right: Slots — independent scroll */}
-          <div className="overflow-y-auto p-5">
-            {calendar && (
-              <SlotsPanel
-                slug={slug}
-                calendar={calendar}
-                leadId={leadId}
-                unlocked={qualified}
-                version={slotsVersion}
-                onConfirm={handleConfirm}
-              />
-            )}
-          </div>
-        </div>
+        {step === 'slot' && (
+          <SlotPicker
+            slotsUrl={`${API}/api/book/${slug}/slots?leadId=${leadId}`}
+            ownerTimezone={calendar.timezone}
+            timezone={timezone}
+            onTimezoneChange={setChosenTimezone}
+            confirming={confirming}
+            version={slotsVersion}
+            onConfirm={(slot) => handleConfirm(slot, timezone)}
+          />
+        )}
       </div>
 
-      <p className="text-xs text-muted-foreground">Powered by I-Opened</p>
+      {!embedded && <p className="text-xs text-muted-foreground">Powered by I-Opened</p>}
     </div>
   );
 }
