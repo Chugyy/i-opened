@@ -1,11 +1,12 @@
 """Pydantic models for booking — admin + public booking flow."""
 
-from typing import Optional, List, Literal
+from typing import Annotated, Optional, List, Literal
 from datetime import datetime
 
-from pydantic import EmailStr, Field
+from pydantic import AfterValidator, EmailStr, Field
 
 from app.api.models.common import BaseSchema, StrUUID
+from app.core.utils.phone import normalize_phone
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +113,7 @@ class QualifyRequest(BaseSchema):
     first_name: str = Field(..., min_length=1, alias="firstName")
     last_name: str = Field(..., min_length=1, alias="lastName")
     email: EmailStr
-    phone: str = Field(..., pattern=r"^\+[1-9]\d{7,14}$")
+    phone: Annotated[str, Field(max_length=40), AfterValidator(normalize_phone)]
     answers: List[AnswerInput] = Field(default_factory=list)
     source: Optional[str] = Field(None, max_length=100)
     utm_source: Optional[str] = Field(None, alias="utmSource", max_length=100)
