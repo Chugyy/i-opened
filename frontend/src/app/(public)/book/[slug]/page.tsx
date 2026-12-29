@@ -181,6 +181,15 @@ function SlotsPanel({
   );
 }
 
+// Dit quel champ corriger quand le serveur refuse le formulaire
+async function submitErrorMessage(res: Response): Promise<string> {
+  const body = await res.json().catch(() => null);
+  const fields: string[] = Array.isArray(body?.detail) ? body.detail.map((d: { loc?: string[] }) => d.loc?.[1]) : [];
+  if (fields.includes('phone')) return 'Numéro de téléphone invalide. Exemple : 06 12 34 56 78 ou +33 6 12 34 56 78.';
+  if (fields.includes('email')) return 'Adresse e-mail invalide.';
+  return 'Erreur lors de la soumission. Réessayez dans un instant.';
+}
+
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
 export default function BookingPage({ params, searchParams }: { params: Promise<{ slug: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
@@ -235,7 +244,7 @@ export default function BookingPage({ params, searchParams }: { params: Promise<
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...contact, answers: questionAnswers, ...trackingParams }),
       });
-      if (!res.ok) { toast.error('Erreur lors de la soumission'); return; }
+      if (!res.ok) { toast.error(await submitErrorMessage(res)); return; }
       const data: QualifyResponse = await res.json();
       setLeadId(data.leadId);
       if (!data.qualified) { setRejected(true); return; }
